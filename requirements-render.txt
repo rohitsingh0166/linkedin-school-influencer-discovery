@@ -1,0 +1,9 @@
+requests
+apify-client
+python-dotenv
+pydantic
+pandas
+scikit-learn
+google-genai
+groq
+streamlit

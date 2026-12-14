@@ -5,14 +5,13 @@ from typing import Any, Dict, List, Optional
 
 from dotenv import load_dotenv
 from pydantic import BaseModel, Field
-from sentence_transformers import SentenceTransformer, util
 
 from discovery import CommentAppearance, CommenterProfile
 
 load_dotenv()
 
 EMBEDDING_MODEL_NAME = "all-MiniLM-L6-v2"
-_EMBEDDER: Optional[SentenceTransformer] = None
+_EMBEDDER: Any = None
 
 # Multi-aspect semantic prototypes (no exact-keyword-only matching)
 TARGET_PROTOTYPES = {
@@ -59,9 +58,11 @@ class RankedCommenter(BaseModel):
     scoring_method: str = ""
 
 
-def _get_embedder() -> SentenceTransformer:
+def _get_embedder() -> Any:
     global _EMBEDDER
     if _EMBEDDER is None:
+        from sentence_transformers import SentenceTransformer
+
         try:
             _EMBEDDER = SentenceTransformer(EMBEDDING_MODEL_NAME, local_files_only=True)
         except Exception:
@@ -77,23 +78,24 @@ def _build_profile_text(c: CommenterProfile) -> str:
     return f"Headline: {headline}. Recent comments: {comments_preview}"
 
 
-def _compute_embedding_signals(
+def _compute_tfidf_signals(
     commenters: List[CommenterProfile], phrase: str
 ) -> List[Dict[str, Any]]:
-    """Compute semantic similarity against school-ecosystem prototypes using SentenceTransformers."""
-    if not commenters:
-        return []
+    """Lightweight (~120MB RAM) semantic n-gram similarity for constrained 512MB cloud containers."""
+    from sklearn.feature_extraction.text import TfidfVectorizer
+    from sklearn.metrics.pairwise import cosine_similarity
 
-    model = _get_embedder()
     proto_labels = list(TARGET_PROTOTYPES.keys())
     proto_texts = list(TARGET_PROTOTYPES.values()) + [
         f"Senior decision-maker, consultant, or influencer relevant to {phrase} in the K-12 school ecosystem."
     ]
     profile_texts = [_build_profile_text(c) for c in commenters]
 
-    proto_embs = model.encode(proto_texts, normalize_embeddings=True)
-    profile_embs = model.encode(profile_texts, normalize_embeddings=True)
-    sim_matrix = util.cos_sim(profile_embs, proto_embs).cpu().tolist()
+    vec = TfidfVectorizer(ngram_range=(1, 2), stop_words="english", sublinear_tf=True)
+    all_vecs = vec.fit_transform(proto_texts + profile_texts)
+    proto_vecs = all_vecs[: len(proto_texts)]
+    profile_vecs = all_vecs[len(proto_texts) :]
+    sim_matrix = cosine_similarity(profile_vecs, proto_vecs).tolist()
 
     results: List[Dict[str, Any]] = []
     for row in sim_matrix:
@@ -101,25 +103,75 @@ def _compute_embedding_signals(
         query_sim = row[-1]
         best_idx = max(range(len(persona_sims)), key=lambda idx: persona_sims[idx])
         best_sim = persona_sims[best_idx]
-
-        # Calibrate cosine similarity (~0.10..0.68) onto a nuanced 0..96 scale
-        combined_raw = 0.65 * best_sim + 0.35 * query_sim
-        normalized = max(0.0, min(96.0, ((combined_raw - 0.10) / 0.58) * 96.0))
-
+        combined_raw = 0.70 * best_sim + 0.30 * query_sim
+        normalized = max(0.0, min(92.0, (combined_raw / 0.25) * 92.0))
         matched_labels = [
             proto_labels[i]
             for i, s in enumerate(persona_sims)
-            if s >= max(0.24, best_sim - 0.05)
+            if s >= max(0.04, best_sim * 0.65)
         ][:3]
-
         results.append(
             {
                 "embedding_score": round(normalized, 1),
-                "top_prototype": proto_labels[best_idx] if best_sim >= 0.22 else "General / Outside K-12 Ecosystem",
+                "top_prototype": proto_labels[best_idx] if best_sim >= 0.03 else "General / Outside K-12 Ecosystem",
                 "semantic_indicators": matched_labels,
             }
         )
     return results
+
+
+def _compute_embedding_signals(
+    commenters: List[CommenterProfile], phrase: str
+) -> tuple[List[Dict[str, Any]], str]:
+    """Compute semantic similarity via SentenceTransformers (or lightweight TF-IDF in 512MB mode)."""
+    if not commenters:
+        return [], EMBEDDING_MODEL_NAME
+
+    low_mem = os.getenv("LOW_MEMORY_MODE", "").strip().lower() in ("1", "true", "yes")
+    if low_mem:
+        return _compute_tfidf_signals(commenters, phrase), "TF-IDF N-Gram Vectors"
+
+    try:
+        from sentence_transformers import util
+
+        model = _get_embedder()
+        proto_labels = list(TARGET_PROTOTYPES.keys())
+        proto_texts = list(TARGET_PROTOTYPES.values()) + [
+            f"Senior decision-maker, consultant, or influencer relevant to {phrase} in the K-12 school ecosystem."
+        ]
+        profile_texts = [_build_profile_text(c) for c in commenters]
+
+        proto_embs = model.encode(proto_texts, normalize_embeddings=True)
+        profile_embs = model.encode(profile_texts, normalize_embeddings=True)
+        sim_matrix = util.cos_sim(profile_embs, proto_embs).cpu().tolist()
+
+        results: List[Dict[str, Any]] = []
+        for row in sim_matrix:
+            persona_sims = row[:-1]
+            query_sim = row[-1]
+            best_idx = max(range(len(persona_sims)), key=lambda idx: persona_sims[idx])
+            best_sim = persona_sims[best_idx]
+
+            # Calibrate cosine similarity (~0.10..0.68) onto a nuanced 0..96 scale
+            combined_raw = 0.65 * best_sim + 0.35 * query_sim
+            normalized = max(0.0, min(96.0, ((combined_raw - 0.10) / 0.58) * 96.0))
+
+            matched_labels = [
+                proto_labels[i]
+                for i, s in enumerate(persona_sims)
+                if s >= max(0.24, best_sim - 0.05)
+            ][:3]
+
+            results.append(
+                {
+                    "embedding_score": round(normalized, 1),
+                    "top_prototype": proto_labels[best_idx] if best_sim >= 0.22 else "General / Outside K-12 Ecosystem",
+                    "semantic_indicators": matched_labels,
+                }
+            )
+        return results, EMBEDDING_MODEL_NAME
+    except (ImportError, MemoryError):
+        return _compute_tfidf_signals(commenters, phrase), "TF-IDF N-Gram Vectors"
 
 
 def _fallback_role_org_location(headline: str) -> Dict[str, str]:
@@ -311,12 +363,12 @@ def analyze_and_rank_commenters(
     if not commenters:
         return []
 
-    emb_signals = _compute_embedding_signals(commenters, phrase)
+    emb_signals, vec_label = _compute_embedding_signals(commenters, phrase)
     g_key = (gemini_api_key or os.getenv("GEMINI_API_KEY") or "").strip()
     q_key = (groq_api_key or os.getenv("GROQ_API_KEY") or "").strip()
 
     llm_map: Dict[str, Dict[str, Any]] = {}
-    used_provider = "Semantic Embeddings Only (all-MiniLM-L6-v2)"
+    used_provider = f"Semantic Vectors ({vec_label})"
 
     if use_llm and (g_key or q_key):
         batches = [
@@ -331,15 +383,19 @@ def analyze_and_rank_commenters(
             if g_key:
                 batch_result = _call_gemini_batch(prompt, id_to_key, g_key)
                 if batch_result:
-                    used_provider = "Hybrid (all-MiniLM-L6-v2 + Gemini LLM)"
+                    used_provider = f"Hybrid ({vec_label} + Gemini LLM)"
 
             if not batch_result and q_key:
                 batch_result, groq_model = _call_groq_batch(prompt, id_to_key, q_key, batch_index=idx)
                 if batch_result:
-                    used_provider = f"Hybrid (all-MiniLM-L6-v2 + Groq {groq_model})"
+                    used_provider = f"Hybrid ({vec_label} + Groq {groq_model})"
 
             if batch_result:
                 llm_map.update(batch_result)
+
+    is_tfidf = vec_label != EMBEDDING_MODEL_NAME
+    llm_weight = 0.80 if is_tfidf else 0.65
+    vec_weight = 1.0 - llm_weight
 
     ranked: List[RankedCommenter] = []
     for c, emb in zip(commenters, emb_signals):
@@ -349,7 +405,7 @@ def analyze_and_rank_commenters(
 
         if llm_data:
             llm_score = float(max(0, min(100, float(llm_data.get("llm_score") or 0))))
-            final_score = min(100.0, round(0.65 * llm_score + 0.35 * emb_score + multi_post_bonus, 1))
+            final_score = min(100.0, round(llm_weight * llm_score + vec_weight * emb_score + multi_post_bonus, 1))
             indicators = [str(x) for x in (llm_data.get("school_ecosystem_indicators") or []) if x]
             if not indicators and emb["semantic_indicators"]:
                 indicators = emb["semantic_indicators"]
@@ -379,7 +435,7 @@ def analyze_and_rank_commenters(
             final_score = min(100.0, round(emb_score + multi_post_bonus, 1))
             indicators = emb["semantic_indicators"] or ["No strong school-ecosystem signal"]
             explanation = (
-                f"Semantic match ({emb_score}/100) via {EMBEDDING_MODEL_NAME} against "
+                f"Semantic match ({emb_score}/100) via {vec_label} against "
                 f"'{emb['top_prototype']}' profile prototype"
                 + (f"; commented across {c.post_count} discovered posts." if c.post_count > 1 else ".")
             )
@@ -401,7 +457,7 @@ def analyze_and_rank_commenters(
                     post_count=c.post_count,
                     post_urls=c.post_urls,
                     appearances=c.appearances,
-                    scoring_method="Semantic Embeddings (all-MiniLM-L6-v2)",
+                    scoring_method=f"Semantic Vectors ({vec_label})",
                 )
             )
 
